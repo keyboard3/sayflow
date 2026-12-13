@@ -1,0 +1,90 @@
+import Foundation
+let cases: [(String,String?)] = [
+ ("你好，确认发送。","你好"), ("请只回复成功。确认发送","请只回复成功。"),
+ ("确认发送",nil), ("先别确认发送给他",nil), ("/approve 确认发送",nil),
+ ("第一行\n第二行确认发送",nil), ("取消输入",nil),("请解释确认发送，确认发送",nil)]
+for (input,expected) in cases { precondition(bodyText(input) == expected) }
+print("Passed",cases.count,"draft checks")
+for blank in ["","\n","\u{200b}","\u{FEFF}"," "] { precondition(Target.isBlank(blank)) }
+precondition(!Target.isBlank("\n有草稿\u{200b}"))
+print("Passed 6 empty field checks")
+precondition(Target.completionChanged("\n","下一步"))
+precondition(Target.completionChanged("一","一二"))
+precondition(!Target.completionChanged("一","一\n"))
+precondition(!Target.completionChanged("", "\u{200B}"))
+precondition(!Target.completionChanged(nil, "正文"))
+precondition(!Target.completionChanged("正文", nil))
+print("Passed 6 Tab change checks")
+precondition(Target.canSubmit(.codex,draft:"问题"))
+precondition(Target.canSubmit(.hermes,draft:"你好"))
+precondition(Target.canSubmit(.other,draft:"你好"))
+precondition(!Target.canSubmit(.codex,draft:"\u{200b}\n"))
+precondition(!Target.canSubmit(.hermes,draft:" /approve"))
+precondition(!Target.canSubmit(.codex,draft:nil))
+precondition(Target.canSubmit(.codex,draft:"建议",completionOf:"\n"))
+precondition(Target.canSubmit(.codex,draft:"继续开发",completionOf:"继续"))
+precondition(!Target.canSubmit(.codex,draft:"旧草稿",completionOf:"旧草稿"))
+precondition(!Target.canSubmit(.codex,draft:"替换",completionOf:"草稿"))
+precondition(!Target.canSubmit(.hermes,draft:"建议",completionOf:""))
+precondition(!Target.canSubmit(.codex,draft:"/approve",completionOf:""))
+print("Passed 12 send checks")
+let chat = "http://127.0.0.1:9120/#/local-test"
+precondition(Target.sameHermesChat(chat,chat))
+precondition(!Target.sameHermesChat(chat,chat+"2"))
+precondition(!Target.sameHermesChat("",""))
+precondition(!Target.sameHermesChat("https://other/", "https://other/"))
+print("Passed 4 Hermes route checks")
+func allowed(_ names:[String], _ text:String = "Color",_ marker:Bool = true,
+             _ send:Int = 1,_ skip:Int = 1,_ mixed:Bool = false) -> Bool {
+    CardRules.eligible(names,context:text,hasQuestion:marker,submits:send,skips:skip,mixed:mixed)
+}
+let options = ["红色","蓝色","绿色"]
+precondition(allowed(options))
+precondition(!allowed(options,"授权执行命令"))
+precondition(!allowed(["Allow once","Cancel"]))
+precondition(!allowed(["红色","红色"]))
+precondition(!allowed(options,"Color",false))
+precondition(!allowed(options,"Color",true,2))
+precondition(!allowed(options,"Color",true,1,0))
+precondition(!allowed(options,"Color",true,1,1,true))
+precondition(CardRules.index("card_2",count:3) == 1)
+precondition(CardRules.index("card_3",count:2) == nil)
+precondition(CardRules.index("card_confirm",count:3) == nil)
+print("Passed 11 question checks")
+let larkURL = "file:///Applications/Lark.app/Contents/Frameworks/version/Resources/webcontent/messenger/messenger-chat/zh-CN.html"
+precondition(Feishu.isChat("com.electron.lark",larkURL,"AXTextArea"))
+precondition(!Feishu.isChat("com.electron.lark",larkURL,"AXTextField"))
+precondition(!Feishu.isChat("com.electron.lark",larkURL.replacingOccurrences(of:"messenger-chat",with:"search-command-bar"),"AXTextArea"))
+precondition(!Feishu.isChat("com.google.Chrome",larkURL,"AXTextArea"))
+precondition(Feishu.placeholder(Feishu.clean("发送给 测试\n\u{200b}\n\u{200b}"),recipient:"测试"))
+precondition(!Feishu.placeholder("发送给 其他人",recipient:"测试"))
+precondition(Feishu.placeholder("可以向自己发送文件或转发消息",recipient:"测试"))
+precondition(Feishu.clean("语流测试\u{200b}\n\u{200b}") == "语流测试")
+precondition(Target.canSubmit(.feishu,draft:"语流测试"))
+precondition(!Target.canSubmit(.feishu,draft:"/approve"))
+precondition(!Target.canSubmit(.feishu,draft:"正文",completionOf:""))
+print("Passed 11 Feishu checks")
+precondition(CardRules.restricted(["允许","拒绝"],context:""))
+for id in ["com.apple.Terminal","com.googlecode.iterm2","com.mitchellh.ghostty","dev.warp.Warp-Stable"] {
+    precondition(!KeyboardPolicy.allows(id,role:"AXTextArea",subrole:"",hint:""))
+}
+precondition(KeyboardPolicy.allows("org.editor",role:"AXTextArea",subrole:"",hint:""))
+precondition(!KeyboardPolicy.allows("org.editor",role:"AXTextField",subrole:"AXSecureTextField",hint:""))
+precondition(!KeyboardPolicy.allows("org.editor",role:"AXTextArea",subrole:"",hint:"xterm-helper-textarea"))
+precondition(KeyboardPolicy.normalized("可以向自己发送文件或转发消息\n\u{200b}",surface:.feishu).isEmpty)
+precondition(KeyboardPolicy.normalized("语流测试\u{200b}\n\u{200b}",surface:.feishu) == "语流测试")
+let plan = KeyboardPolicy.submission("语流测试，确认发送。",before:"")
+precondition(plan?.body == "语流测试" && plan?.suffix == "，确认发送。")
+precondition(KeyboardPolicy.submission("已有文字加一句。确认发送",before:"已有文字")?.body == "已有文字加一句。")
+for invalid in ["确认发送","不要确认发送给他","/approve确认发送","无口令","重复确认发送确认发送","两行\n正文确认发送"] {
+    precondition(KeyboardPolicy.submission(invalid,before:"") == nil)
+}
+precondition(KeyboardPolicy.submission("旧草稿确认发送",before:"旧草稿") == nil)
+precondition(KeyboardPolicy.submission("新草稿确认发送",before:"旧草稿") == nil)
+print("Passed inline keyboard checks")
+let richText = "🌊测试确认发送\u{200B}\n\u{200B}"
+precondition(KeyboardPolicy.isSuffixRange(NSRange(location:4,length:4),raw:richText,suffix:"确认发送"))
+precondition(!KeyboardPolicy.isSuffixRange(NSRange(location:4,length:4),raw:"🌊测试确认发送文字",suffix:"确认发送"))
+precondition(!KeyboardPolicy.isSuffixRange(NSRange(location:2,length:4),raw:richText,suffix:"确认发送"))
+precondition(!KeyboardPolicy.isSuffixRange(NSRange(location:4,length:40),raw:richText,suffix:"确认发送"))
+print("Passed 4 UTF-16 selection checks")
