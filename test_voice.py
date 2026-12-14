@@ -60,3 +60,10 @@ class Intent(unittest.TestCase):
             self.assertIsNone(intent(phrase))
             self.assertIsNone(intent('贾维斯不要'+phrase))
         self.assertEqual(intent('结束听写'),'stop_dictation')
+
+    def test_unified_voice_send(self):
+        for text in ('贾维斯发送', '贾维斯，发送。', 'Jarvis 发送', '嘿，贾维斯发送'):
+            self.assertEqual(intent(text), 'send_draft')
+        self.assertEqual(intent('确认发送'), 'send')
+        for text in ('贾维斯先别发送', '我说贾维斯发送', '确认发送了吗'):
+            self.assertIsNone(intent(text))

@@ -88,3 +88,33 @@ precondition(!KeyboardPolicy.isSuffixRange(NSRange(location:4,length:4),raw:"�
 precondition(!KeyboardPolicy.isSuffixRange(NSRange(location:2,length:4),raw:richText,suffix:"确认发送"))
 precondition(!KeyboardPolicy.isSuffixRange(NSRange(location:4,length:40),raw:richText,suffix:"确认发送"))
 print("Passed 4 UTF-16 selection checks")
+let sendExamples = ["贾维斯发送","贾维斯，发送。","嘿，贾维斯发送","Jarvis 发送","确认发送","贾威斯发送","贾维斯按回车"]
+for command in sendExamples {
+    let raw = "七加八等于几，" + command
+    let cleaned = KeyboardPolicy.submission(raw,before:"")
+    precondition(cleaned?.body == "七加八等于几")
+    precondition(cleaned?.suffix == "，" + command)
+    precondition(KeyboardPolicy.submission(command,before:"") == nil)
+}
+precondition(KeyboardPolicy.submission("我刚说“确认发送”没反应。贾维斯发送",before:"")?.body == "我刚说“确认发送”没反应。")
+precondition(KeyboardPolicy.submission("为什么确认发送没生效？确认发送",before:"")?.body == "为什么确认发送没生效？")
+for invalid in ["正文贾维斯发送给同事","正文贾维斯不要发送","正文贾维斯发送贾维斯发送","/approve贾维斯发送","旧草稿，贾维斯发送"] {
+    precondition(KeyboardPolicy.submission(invalid,before:invalid.hasPrefix("旧") ? "旧草稿" : "") == nil)
+}
+print("Passed unified send suffix checks")
+var watch = DictationWatch()
+let sample = "九加六等于几？贾维斯发送。"
+precondition(watch.sample(sample,before:"",active:true,now:0) == .wait)
+precondition(watch.sample(sample,before:"",active:true,now:1.19) == .wait)
+precondition(watch.sample(sample,before:"",active:true,now:1.2) == .send)
+for invalid in ["贾维斯发送","九加六等于几确认发送","九加六等于几贾维斯发送给他","九加六等于几贾维斯别发送"] {
+    precondition(watch.sample(invalid,before:"",active:true,now:2) == .wait)
+    precondition(watch.sample(invalid,before:"",active:true,now:4) == .wait)
+}
+precondition(watch.sample(sample,before:sample,active:true,now:5) == .wait)
+precondition(watch.sample(sample,before:"",active:true,now:6) == .wait)
+precondition(watch.sample("新"+sample,before:"",active:true,now:7.3) == .wait)
+precondition(watch.sample("新"+sample,before:"",active:nil,now:9) == .wait)
+for i in 0..<6 { precondition(watch.sample(nil,before:"",active:false,now:10+Double(i)) == .wait) }
+precondition(watch.sample(nil,before:"",active:false,now:16) == .stopped)
+print("Passed stable WeType command and audio dropout checks")

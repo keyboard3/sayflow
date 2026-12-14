@@ -193,17 +193,47 @@ struct Target {
               Self.sameHermesChat(url, now.url) else { return false }
         return now.blank
     }
+    func sameWindowAndRoute(_ now:Target) -> Bool {
+        app.processIdentifier == now.app.processIdentifier && CFEqual(win,now.win) &&
+            title == now.title && url == now.url && surface == now.surface
+    }
     func matches() -> Bool {
         guard let now = Target.capture() else { return false }
-        return app.processIdentifier == now.app.processIdentifier && CFEqual(win,now.win) &&
-            CFEqual(field,now.field) && title == now.title && url == now.url && surface == now.surface
+        return sameWindowAndRoute(now) && CFEqual(field,now.field)
     }
+}
+
+// Match the last spoken command only. Earlier mentions belong to the message.
+func trailingCommand(_ raw:String) -> Range<String.Index>? {
+    let pattern = #"(?i)(?:确\s*认\s*发\s*送|(?:(?:嘿|嗨|hey)[\s,，、]*)?(?:[贾甲佳加][维威][斯丝思]|jarvis)[\s,，、]*(?:发\s*送|(?:按)?回车))[\s。，！、,.!?？]*$"#
+    return raw.range(of:pattern,options:.regularExpression)
 }
 
 func bodyText(_ raw: String) -> String? {
     let clean = raw.trimmingCharacters(in:.whitespacesAndNewlines)
-    guard let suffix = clean.range(of:#"确\s*认\s*发\s*送[\s。，！、,.!?？]*$"#,options:.regularExpression) else { return nil }
+    guard let suffix = trailingCommand(clean) else { return nil }
     let text = String(clean[..<suffix.lowerBound]).trimmingCharacters(in:.whitespacesAndNewlines.union(CharacterSet(charactersIn:"，,、")))
-    guard !text.isEmpty, !text.hasPrefix("/"), !text.contains("确认发送"), !text.contains("\n"), !text.contains("\r"), !text.contains("\t") else { return nil }
+    guard !text.isEmpty, !text.hasPrefix("/"), !text.hasPrefix("／"), trailingCommand(text) == nil,
+          !text.contains("\n"), !text.contains("\r"), !text.contains("\t") else { return nil }
     return text
+}
+
+// A second signal for an active SayFlow session only. Never scan idle drafts.
+struct DictationWatch {
+    private var candidate:String?
+    private var since:TimeInterval = 0
+    private var inactive = 0
+    enum Decision { case wait, send, stopped }
+    mutating func sample(_ raw:String?, before:String, active:Bool?, now:TimeInterval) -> Decision {
+        inactive = active == false ? inactive + 1 : 0
+        guard let raw, raw.range(of:#"贾维斯[ ，,、]*发送[。，！、,.!?？ ]*$"#,options:.regularExpression) != nil,
+              let plan = KeyboardPolicy.submission(raw,before:before),
+              plan.suffix.contains("贾维斯") else {
+            candidate = nil
+            return inactive >= 7 ? .stopped : .wait
+        }
+        if candidate != raw { candidate = raw; since = now }
+        if now - since >= 1.2 && active != nil { return .send }
+        return inactive >= 7 ? .stopped : .wait
+    }
 }

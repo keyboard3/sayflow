@@ -21,9 +21,20 @@ final class Controller: NSObject, NSApplicationDelegate {
     let item = NSStatusBar.system.statusItem(withLength:NSStatusItem.variableLength)
     let menu = NSMenu()
     let info = NSMenuItem()
+    let micRow = NSMenuItem()
+    let axRow = NSMenuItem()
+    let keyboardRow = NSMenuItem()
+    var lastPermissions = ""
     let toggle = NSMenuItem()
     let login = NSMenuItem()
     var before = ""
+    var watch = DictationWatch()
+    var expectedDictation:String?
+    var recoveryFingerprint:Int?
+    var recoveryTarget: Target? {
+        didSet { recoveryFingerprint = nil }
+    }
+    var uncertainSend: (target:Target, draft:String)?
     var ear: Ear?
     var stage = Stage.idle
     var target: Target?
@@ -40,7 +51,10 @@ final class Controller: NSObject, NSApplicationDelegate {
         toggle.target = self
         toggle.action = #selector(pause)
         menu.addItem(toggle)
-        add("检查权限",#selector(authorize))
+        menu.addItem(micRow)
+        menu.addItem(axRow)
+        menu.addItem(keyboardRow)
+        add("检查权限",#selector(checkPermissions))
         add("取消本轮听写",#selector(cancel))
         let enter = add("Codex 使用 ⌘↩ 发送",#selector(changeEnter))
         enter.state = UserDefaults.standard.bool(forKey:"commandEnter") ? .on : .off
@@ -55,8 +69,7 @@ final class Controller: NSObject, NSApplicationDelegate {
         logState("登录项状态 \(SMAppService.mainApp.status.rawValue)")
         authorize()
         timer = Timer.scheduledTimer(withTimeInterval:2,repeats:true) { [weak self] _ in
-            guard let self, !self.paused else { return }
-            if self.ear == nil && self.authorized { self.start() }
+            self?.refreshPermissions()
         }
     }
     @discardableResult func add(_ name:String,_ action:Selector)->NSMenuItem {
@@ -65,20 +78,52 @@ final class Controller: NSObject, NSApplicationDelegate {
         menu.addItem(entry)
         return entry
     }
-    var authorized:Bool { AVCaptureDevice.authorizationStatus(for:.audio) == .authorized && AXIsProcessTrusted() && CGPreflightPostEventAccess() }
-    @objc func authorize() {
-        if AVCaptureDevice.authorizationStatus(for:.audio) == .notDetermined {
-            status("等待麦克风授权")
-            AVCaptureDevice.requestAccess(for:.audio) { _ in DispatchQueue.main.async { self.authorize() } }
+    var authorized:Bool {
+        AVCaptureDevice.authorizationStatus(for:.audio) == .authorized &&
+            AXIsProcessTrusted() && CGPreflightPostEventAccess()
+    }
+    @objc func checkPermissions() {
+        refreshPermissions()
+        if ready && stage == .idle && authorized { status("权限正常 · 监听中") }
+    }
+    func refreshPermissions() {
+        let audio = AVCaptureDevice.authorizationStatus(for:.audio)
+        let ax = AXIsProcessTrusted()
+        // Avoid caching a negative result before Accessibility is granted.
+        let post = ax && CGPreflightPostEventAccess()
+        let mic:String
+        switch audio {
+        case .authorized: mic = "已允许"
+        case .notDetermined: mic = "等待选择"
+        case .denied: mic = "未允许"
+        case .restricted: mic = "受系统限制"
+        @unknown default: mic = "未知"
+        }
+        micRow.title = "麦克风 · " + mic
+        axRow.title = "辅助功能 · " + (ax ? "已允许" : "未生效")
+        keyboardRow.title = "模拟按键 · " + (!ax ? "待辅助功能开启" : post ? "可用" : "不可用，先重启 SayFlow")
+        let summary = [micRow.title,axRow.title,keyboardRow.title].joined(separator:" / ")
+        let changed = lastPermissions != summary
+        if changed { lastPermissions = summary; logState(summary) }
+        if audio != .authorized || !ax || !post {
+            let listening = ear != nil
+            if listening { stop() }
+            if !paused && (changed || listening) {
+                status(audio != .authorized ? micRow.title : (!ax ? axRow.title : keyboardRow.title))
+            }
             return
         }
-        if !AXIsProcessTrusted() {
-            status("等待辅助功能授权")
+        if !paused && ear == nil { start() }
+    }
+    func authorize() {
+        refreshPermissions()
+        let mic = AVCaptureDevice.authorizationStatus(for:.audio)
+        if mic == .notDetermined {
+            AVCaptureDevice.requestAccess(for:.audio) { _ in DispatchQueue.main.async { self.authorize() } }
+        } else if mic == .authorized && !AXIsProcessTrusted() {
             let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
             _ = AXIsProcessTrustedWithOptions([key:true] as CFDictionary)
         }
-        if authorized { start() }
-        else { status("请检查麦克风和辅助功能权限") }
     }
     func start() {
         guard ear == nil, !paused, authorized else { return }
@@ -91,7 +136,7 @@ final class Controller: NSObject, NSApplicationDelegate {
     func stop() { ear?.stop(); ear = nil; ready = false; cancel() }
     @objc func pause() {
         paused.toggle()
-        if paused { stop(); status("已暂停") } else { authorize() }
+        if paused { stop(); status("已暂停") } else { lastPermissions = ""; refreshPermissions() }
     }
     @objc func quit() { NSApp.terminate(nil) }
     func applicationWillTerminate(_ n:Notification) { stop() }
@@ -126,10 +171,17 @@ final class Controller: NSObject, NSApplicationDelegate {
         case (.idle, let command) where command.hasPrefix("card_"):
             handleCard(command)
         case (.idle,"wake"): begin()
-        case (.idle,"tab"), (.idle,"complete_send"), (.idle,"send_draft"),
+        case (.idle,"send_draft"):
+            sendCurrent()
+        case (.idle,"send") where recoveryTarget?.matches() == true:
+            sendCurrent(requireSuffix:true)
+        case (.idle,"tab"), (.idle,"complete_send"),
              (.idle,"newline"), (.idle,"undo"), (.idle,"select_all"), (.idle,"escape"):
             startShortcut(event)
-        case (.recording,"send"): end()
+        case (.recording,"send"), (.recording,"send_draft"):
+            end()
+        case (.opening,"send_draft") where ownsVoice && weTypeActive() == true:
+            end()
         case (.recording,"retry"),(.recording,"stop_dictation"),(.recording,"escape"):
             cancel()
         case (_,"cancel") where stage != .idle: cancel()
@@ -149,6 +201,36 @@ final class Controller: NSObject, NSApplicationDelegate {
         finish()
         status(message)
         tone("Basso")
+    }
+    func sendCurrent(requireSuffix:Bool = false) {
+        guard let t = Target.capture(), t.matches() else {
+            failShortcut("请先聚焦原输入框")
+            return
+        }
+        logState("已识别发送 · 核对当前状态")
+        // A manual WeType session may be active even when SayFlow is idle.
+        if weTypeActive() == true {
+            target = t
+            before = ""
+            ownsVoice = true
+            end()
+            return
+        }
+        guard let text = t.value else { failShortcut("无法读取正文"); return }
+        if let original = recoveryTarget, trailingCommand(text) != nil,
+           original.matches() || (original.sameWindowAndRoute(t) && recoveryFingerprint == text.hashValue) {
+            target = t
+            before = ""
+            end()
+            return
+        }
+        guard !requireSuffix, trailingCommand(text) == nil else {
+            failShortcut("请核对残留口令，未发送")
+            return
+        }
+        sequence += 1
+        stage = .shortcut
+        submitDraft(t,text)
     }
     func startShortcut(_ event:String) {
         sequence += 1
@@ -170,10 +252,6 @@ final class Controller: NSObject, NSApplicationDelegate {
             return
         }
         guard let previous = t.value else { failShortcut("无法核对正文"); return }
-        if event == "send_draft" {
-            submitDraft(t, previous)
-            return
-        }
         guard t.surface == .codex else {
             failShortcut("补全仅适用于 Codex")
             return
@@ -212,16 +290,22 @@ final class Controller: NSObject, NSApplicationDelegate {
         press(36,flags:cmd ? .maskCommand : [])
     }
     func submitDraft(_ t:Target, _ draft:String) {
+        if let pending = uncertainSend, pending.draft == draft, pending.target.matches() {
+            failShortcut("上次已按发送键，请手动核对，未重发")
+            return
+        }
         guard Target.canSubmit(t.surface, draft:draft) else {
             failShortcut("空白或命令草稿，未发送")
             return
         }
         after(0.22) {
             guard self.stage == .shortcut, self.ready, self.authorized,
-                  t.value == draft, t.matches() else {
+                  t.value == draft, t.matches(), weTypeActive() != true else {
                 self.failShortcut("目标或正文已变化，未发送")
                 return
             }
+            self.recoveryTarget = nil
+            self.uncertainSend = (t,draft)
             self.pressSend(t.surface)
             self.status("已按发送键 · " + t.surface.rawValue)
             self.checkCleared(t, 12)
@@ -230,6 +314,7 @@ final class Controller: NSObject, NSApplicationDelegate {
     func checkCleared(_ t:Target, _ remaining:Int) {
         after(0.15) {
             if t.clearedAfterSend() {
+                self.uncertainSend = nil
                 self.finish()
                 self.status("发送后输入框已清空 · " + t.surface.rawValue)
                 self.tone("Sent")
@@ -253,6 +338,7 @@ final class Controller: NSObject, NSApplicationDelegate {
         sequence += 1
         stage = .opening
         target = t
+        recoveryTarget = nil
         before = initial
         status("原地听写 · " + t.surface.rawValue)
         sound = NSSound(contentsOf:resources.appendingPathComponent("models/ready.wav"),byReference:false)
@@ -269,6 +355,7 @@ final class Controller: NSObject, NSApplicationDelegate {
     }
     func awaitVoice(_ t:Target,_ remaining:Int) {
         if weTypeActive() == true {
+            watch = DictationWatch()
             stage = .recording
             status("微信原地收音中")
             monitor(t)
@@ -288,13 +375,26 @@ final class Controller: NSObject, NSApplicationDelegate {
                 self.failShortcut("焦点改变，停止听写 · 未发送")
                 return
             }
-            if weTypeActive() == false {
+            let raw = t.value
+            switch self.watch.sample(raw,before:self.before,active:weTypeActive(),now:ProcessInfo.processInfo.systemUptime) {
+            case .wait: self.monitor(t)
+            case .send:
+                guard let raw, t.matches(), t.value == raw else {
+                    self.stopVoice()
+                    self.failShortcut("原框发生变化，未发送")
+                    return
+                }
+                self.expectedDictation = raw
+                logState("微信末尾口令稳定 · 触发收音结束")
+                self.end()
+            case .stopped:
                 self.ownsVoice = false
+                self.recoveryTarget = t
+                self.recoveryFingerprint = t.value?.hashValue
                 self.finish()
                 self.status("听写已结束，文字保留在原处")
                 return
             }
-            self.monitor(t)
         }
     }
     func stopVoice() {
@@ -306,33 +406,67 @@ final class Controller: NSObject, NSApplicationDelegate {
         stage = .ending
         stopVoice()
         guard let t = target, t.matches() else { failShortcut("焦点改变，未发送"); return }
-        status("已识别确认发送 · 核对原文")
+        recoveryTarget = t
+        status("已识别发送 · 停止听写并核对末尾口令")
         settle(t,20,nil)
     }
-    func settle(_ t:Target,_ attempts:Int,_ previous:String?) {
+    func settle(_ t:Target,_ attempts:Int,_ previous:String?,_ stable:Int = 0) {
         after(0.24) {
-            guard self.authorized, t.matches(), attempts > 0 else {
-                self.failShortcut("焦点或口令无法确认，未发送")
+            guard self.authorized, t.matches() else {
+                self.failShortcut("原输入框失焦，未发送")
                 return
             }
             let raw = t.value
-            if weTypeActive() == false, let raw, previous == raw,
+            let stopped = weTypeActive() == false
+            guard attempts > 0 else {
+                self.failShortcut(stopped ? "未核实末尾口令，请检查原框" : "微信仍在收音或状态未知，未发送")
+                return
+            }
+            let samples = stopped && previous == raw ? stable + 1 : 0
+            if stopped, let raw, samples >= 4,
                let plan = KeyboardPolicy.submission(raw,before:self.before) {
+                if let expected = self.expectedDictation,
+                   KeyboardPolicy.submission(expected,before:self.before)?.body != plan.body {
+                    self.failShortcut("停止收音后正文发生变化，未发送")
+                    return
+                }
+                self.recoveryFingerprint = raw.hashValue
                 self.removeCommand(t,raw,plan.body,plan.suffix)
             } else {
-                self.settle(t,attempts-1,raw)
+                self.settle(t,attempts-1,raw,samples)
             }
         }
     }
     func removeCommand(_ t:Target,_ raw:String,_ body:String,_ suffix:String) {
         guard t.matches(), t.value == raw else { failShortcut("正文已变，未发送"); return }
-        _ = t.markSuffix(suffix)
+        if t.surface == .codex && t.selectedRange?.length == 0 {
+            // Chromium editors can re-render when their AX selection is set.
+            // Select from the caret and verify the actual suffix before deleting.
+            for _ in suffix {
+                guard t.matches() else { failShortcut("选区焦点改变，未发送"); return }
+                press(123,flags:.maskShift)
+            }
+        } else {
+            _ = t.markSuffix(suffix)
+        }
         verifySuffix(t,raw,body,suffix,attempt:0)
     }
     func verifySuffix(_ t:Target,_ raw:String,_ body:String,_ suffix:String,attempt:Int) {
         after(0.18) {
-            guard self.authorized, t.matches(), t.value == raw, weTypeActive() == false else {
-                self.failShortcut("选区核验时焦点、内容或收音状态已变")
+            guard self.authorized, t.matches() else {
+                self.failShortcut("选区核验时焦点已变")
+                return
+            }
+            guard t.value == raw else {
+                if attempt < 2 {
+                    self.verifySuffix(t,raw,body,suffix,attempt:attempt+1)
+                } else {
+                    self.failShortcut("选区核验时正文已变，未发送")
+                }
+                return
+            }
+            guard weTypeActive() == false else {
+                self.failShortcut("微信收音未停止，未发送")
                 return
             }
             if !t.suffixSelected(suffix) {
@@ -366,10 +500,13 @@ final class Controller: NSObject, NSApplicationDelegate {
         sequence += 1
         stage = .idle
         target = nil
+        expectedDictation = nil
+        watch = DictationWatch()
         before = ""
         item.button?.title = ready ? "SF" : "SF …"
     }
     @objc func cancel() {
+        recoveryTarget = nil
         stopVoice()
         finish()
         status("已停止 · 原框文字保留")
