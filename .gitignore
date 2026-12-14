@@ -3,3 +3,8 @@
 models/
 __pycache__/
 .DS_Store
+*.wav
+*.pcm
+*.bin
+*.dylib
+*.a

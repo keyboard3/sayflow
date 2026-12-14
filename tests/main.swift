@@ -118,3 +118,26 @@ precondition(watch.sample("新"+sample,before:"",active:nil,now:9) == .wait)
 for i in 0..<6 { precondition(watch.sample(nil,before:"",active:false,now:10+Double(i)) == .wait) }
 precondition(watch.sample(nil,before:"",active:false,now:16) == .stopped)
 print("Passed stable WeType command and audio dropout checks")
+
+let request = "00000000-0000-4000-8000-000000000001"
+let approvalText = """
+接续原 Codex 会话 · 仅本次授权
+请求号 \(request)
+
+接续 Codex 会话 测试
+目录 /example
+会话 \(request)
+基于轮次 \(request)
+仅向这个会话发送以下正文一次。请核对涉及的外部操作。
+
+算术题
+
+—— 任务内容结束 ——
+"""
+precondition(BridgeRules.valid(approvalText))
+for changed in ["", "echo "+approvalText, approvalText+approvalText, approvalText+" extra",
+                approvalText.replacingOccurrences(of:"仅本次授权",with:"永久授权"),
+                approvalText.replacingOccurrences(of:"请求号 "+request,with:"请求号 invalid")] {
+    precondition(!BridgeRules.valid(changed))
+}
+print("Passed bridge approval format checks")

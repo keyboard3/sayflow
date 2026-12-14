@@ -165,10 +165,12 @@ final class Controller: NSObject, NSApplicationDelegate {
     }
     func receive(_ event:String) {
         if event == "exit" { stop(); paused = true; status("识别进程结束，请恢复监听"); return }
+        if event == "dual" { logState("Jarvis + SenseVoice 双引擎已载入"); return }
+        if event == "fallback" { logState("Jarvis 不可用 · 仅 SenseVoice"); return }
         if event == "ready" { ready = true; status("待机 · 嘿，贾维斯"); return }
         guard ready, !paused, authorized else { return }
         switch (stage,event) {
-        case (.idle, let command) where command.hasPrefix("card_"):
+        case (.idle, let command) where command.hasPrefix("card_") || command.hasPrefix("bridge_"):
             handleCard(command)
         case (.idle,"wake"): begin()
         case (.idle,"send_draft"):
@@ -523,7 +525,12 @@ extension Controller {
         sequence += 1
         stage = .shortcut
         status("卡片口令 · " + command)
-        let result = runCardCommand(command)
+        let bridge = command.hasPrefix("bridge_")
+        if bridge && Bundle.main.object(forInfoDictionaryKey:"SayFlowBridge") as? Bool != true {
+            failShortcut("构建时未启用 Hermes 接续审批")
+            return
+        }
+        let result = bridge ? runBridgeCommand(command) : runCardCommand(command)
         finish()
         status(result.message)
         tone(result.ok ? "Pop" : "Basso")

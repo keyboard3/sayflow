@@ -10,7 +10,19 @@ for file in models/{model.int8.onnx,silero.onnx,tokens.txt}; do
     exit 1
   fi
 done
-.venv/bin/python -I -B listen.py models </dev/null
+wake="$app/Contents/Resources/models/jarvis"
+lib="$app/Contents/Frameworks/libwake.dylib"
+if [[ "${SAYFLOW_JARVIS:-0}" == 1 ]]; then
+  bash build_wake.sh
+  mkdir -p "$wake" "$app/Contents/Frameworks"
+  cp models/jarvis/{ggml-tiny-Q8,silero_vad,wake.tiny-Q8}.bin "$wake/"
+  chmod 600 "$wake/wake.tiny-Q8.bin"
+  cp .build/libwake.dylib "$lib"
+  codesign --force --sign "${SAYFLOW_SIGN_IDENTITY:--}" --timestamp=none "$lib"
+elif [[ -d "$wake" || -f "$lib" ]]; then
+  rm -f "$lib" "$wake"/{ggml-tiny-Q8,silero_vad,wake.tiny-Q8}.bin
+  if [[ -d "$wake" ]]; then rmdir "$wake"; fi
+fi
 swiftc -target arm64-apple-macosx14.2 -O main.swift Ear.swift Target.swift Card.swift -o "$app/Contents/MacOS/SayFlow"
 python3 make_tone.py "$app/Contents/Resources/sent.wav"
 cp listen.py "$app/Contents/Resources/"
@@ -22,9 +34,12 @@ if [[ -s models/ready.wav ]]; then
 else
   python3 make_tone.py "$app/Contents/Resources/models/ready.wav" ready
 fi
+events=$(.venv/bin/python -I -B "$app/Contents/Resources/listen.py" "$app/Contents/Resources/models" </dev/null)
+grep -x ready <<<"$events"
+if [[ "${SAYFLOW_JARVIS:-0}" == 1 ]]; then grep -x dual <<<"$events"; fi
 python3 - <<'PY'
-import pathlib,plistlib
-info=dict(CFBundleExecutable='SayFlow',CFBundleName='SayFlow',CFBundleDisplayName='SayFlow',CFBundleIdentifier='local.sayflow.voice',CFBundleVersion='1',CFBundleShortVersionString='0.1.0',CFBundlePackageType='APPL',LSMinimumSystemVersion='14.2',LSUIElement=True,LSMultipleInstancesProhibited=True,NSMicrophoneUsageDescription='在 Mac 本地识别唤醒词和控制口令。SayFlow 不保存录音。',NSAccessibilityUsageDescription='核对输入框，启动微信听写，按口令输入、发送或补全。')
+import os,pathlib,plistlib
+info=dict(SayFlowBridge=os.getenv("SAYFLOW_BRIDGE")=="1",CFBundleExecutable='SayFlow',CFBundleName='SayFlow',CFBundleDisplayName='SayFlow',CFBundleIdentifier='local.sayflow.voice',CFBundleVersion='1',CFBundleShortVersionString='0.1.0',CFBundlePackageType='APPL',LSMinimumSystemVersion='14.2',LSUIElement=True,LSMultipleInstancesProhibited=True,NSMicrophoneUsageDescription='在 Mac 本地识别唤醒词和控制口令。SayFlow 不保存录音。',NSAccessibilityUsageDescription='核对输入框，启动微信听写，按口令输入、发送或补全。')
 pathlib.Path('.build/SayFlow.app/Contents/Info.plist').write_bytes(plistlib.dumps(info))
 PY
 if [[ -n "${SAYFLOW_SIGN_IDENTITY:-}" ]]; then

@@ -178,3 +178,105 @@ func runCardCommand(_ command:String) -> CardResult {
     }
     return CardResult("已按卡片控件 · " + command,true)
 }
+
+enum BridgeRules {
+    static func valid(_ text:String) -> Bool {
+        let uuid = #"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"#
+        let pattern = #"\A接续原 Codex 会话 · 仅本次授权\s+请求号 \#(uuid)\s+接续 Codex 会话 .+?\s+目录 /.+?\s+会话 \#(uuid)\s+基于轮次 \#(uuid)\s+仅向这个会话发送以下正文一次。请核对涉及的外部操作。\s+\S.*?\s+—— 任务内容结束 ——\z"#
+        return text.components(separatedBy:"接续原 Codex 会话 · 仅本次授权").count == 2 &&
+            text.range(of:"(?s)" + pattern,options:.regularExpression) != nil
+    }
+}
+
+private struct BridgeCard {
+    let text:String
+    let run:AX
+    let deny:AX
+    let page:AX
+}
+
+private final class BridgeReader {
+    private let deadline = ProcessInfo.processInfo.systemUptime + 2
+    private var remaining = 3500
+    private var regions = [AX]()
+    private var incomplete = false
+    private func walk(_ node:AX, depth:Int = 0, visit:(AX,String)->Bool) {
+        guard !incomplete, depth < 55, remaining > 0,
+              ProcessInfo.processInfo.systemUptime < deadline else { incomplete = true; return }
+        remaining -= 1
+        let role = str(node,"AXRole")
+        guard visit(node,role), !["AXButton","AXStaticText","AXTextField","AXTextArea",
+              "AXMenuBar","AXToolbar","AXTabGroup","AXScrollBar"].contains(role) else { return }
+        for part in attr(node,"AXChildren") as? [AX] ?? [] {
+            walk(part,depth:depth+1,visit:visit)
+        }
+    }
+    func read(_ window:AX) -> BridgeCard? {
+        walk(window) { n,role in
+            if role == "AXWebArea" { return webURL(n).hasPrefix("http://127.0.0.1:9120/") }
+            if role == "AXGroup" && ["approval needed","需要审批"].contains(label(n)) {
+                self.regions.append(n)
+                return false
+            }
+            return true
+        }
+        guard regions.count == 1, let region = regions.first,
+              webURL(region).hasPrefix("http://127.0.0.1:9120/") else { return nil }
+        var articles = [AX]()
+        walk(region) { n,_ in
+            if str(n,"AXSubrole") == "AXDocumentArticle" { articles.append(n); return false }
+            return true
+        }
+        guard articles.count == 1, let article = articles.first else { return nil }
+        var texts = [String](), buttons = [AX]()
+        walk(article) { n,role in
+            if role == "AXStaticText" { texts.append(str(n,"AXValue")) }
+            if role == "AXButton" { buttons.append(n) }
+            return true
+        }
+        guard !incomplete, buttons.count == 2,
+              ["reject","拒绝"].contains(label(buttons[0])),
+              ["run","run ↵","运行","运行 ↵"].contains(label(buttons[1])),
+              let start = texts.firstIndex(where:{$0.hasPrefix("接续原 Codex 会话")}),
+              start > 0, ["Command","命令"].contains(texts[start-1]) else { return nil }
+        let text = texts[start...].joined(separator:"")
+        guard BridgeRules.valid(text) else { return nil }
+        return BridgeCard(text:text,run:buttons[1],deny:buttons[0],page:region)
+    }
+}
+
+func runBridgeCommand(_ command:String) -> CardResult {
+    guard let app = NSWorkspace.shared.frontmostApplication, app.bundleIdentifier == "com.google.Chrome",
+          weTypeActive() != true else { return CardResult("请在 Chrome 前台打开 Hermes 并结束听写") }
+    let root = AXUIElementCreateApplication(app.processIdentifier)
+    AXUIElementSetMessagingTimeout(root,0.25)
+    guard let win = child(root,"AXFocusedWindow"), str(win,"AXSubrole") == "AXStandardWindow",
+          child(win,"AXSheet") == nil, let card = BridgeReader().read(win) else {
+        return CardResult("未找到唯一可核实的 Hermes 接续审批")
+    }
+    func actionable(_ button:AX) -> Bool {
+        guard visible(button,in:win), attr(button,"AXEnabled") as? Bool == true,
+              let rect = bounds(button) else { return false }
+        var hit:AX?
+        guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(),Float(rect.midX),Float(rect.midY),&hit) == .success else {return false}
+        for _ in 0..<6 {
+            guard let node = hit else {break}
+            if CFEqual(node,button) {return true}
+            hit = child(node,"AXParent")
+        }
+        return false
+    }
+    guard actionable(card.run), actionable(card.deny) else {return CardResult("审批按钮被遮挡或不可用")}
+    if command == "bridge_probe" {return CardResult("已找到 Codex 单次接续审批",true)}
+    guard ["bridge_allow","bridge_deny"].contains(command),
+          let fresh = BridgeReader().read(win), fresh.text == card.text,
+          CFEqual(fresh.page,card.page), CFEqual(fresh.run,card.run), CFEqual(fresh.deny,card.deny),
+          NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier,
+          let current = child(root,"AXFocusedWindow"), CFEqual(win,current)
+          else {return CardResult("审批或窗口已变，未执行")}
+    let allow = command == "bridge_allow"
+    let button = allow ? fresh.run : fresh.deny
+    guard actionable(button), AXUIElementPerformAction(button,kAXPressAction as CFString) == .success
+          else {return CardResult("未确认审批操作，请核对卡片")}
+    return CardResult(allow ? "已按仅本次批准" : "已按拒绝",true)
+}
