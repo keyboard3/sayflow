@@ -88,6 +88,10 @@ def intent(text):
 def retry_event(text, second):
     # A name mistranscription is never sufficient to authorize an action.
     word = normalized(text)
+    # Only retry a whole short send candidate. Never execute a near miss alone.
+    candidate = addressed(word.replace('为', '维', 1))
+    if candidate and candidate[0] != '黑' and candidate[1] in ('发送', '发素'):
+        return 'send_draft' if intent(second()) == 'send_draft' else None
     if word.startswith('教育师'):
         action = BRIDGE_ACTIONS.get(word[3:])
         if action and intent(second()) == action:

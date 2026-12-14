@@ -2,6 +2,15 @@ import unittest
 from listen import intent, retry_event
 
 class Intent(unittest.TestCase):
+    def test_direct_send_second_pass(self):
+        for text in ('贾为斯发送', '贾维丝发素'):
+            self.assertIsNone(intent(text))
+            self.assertEqual(retry_event(text, lambda:'贾维斯发送'), 'send_draft')
+            for other in (text, '确认发送', '贾维斯不要发送', '贾维斯批准'):
+                self.assertIsNone(retry_event(text, lambda:other))
+        for text in ('不要发送', '贾为斯不发送', '贾维丝发素吗', '贾为斯发送给他', '贾为斯批准'):
+            self.assertIsNone(retry_event(text, lambda:self.fail('unexpected retry')))
+
     def test_bridge(self):
         for phrase, event in [('贾维斯，检查审批','bridge_probe'), ('贾维斯允许执行','bridge_allow'),
                               ('賈維斯允許執行','bridge_allow'), ('贾维斯，拒绝执行','bridge_deny'), ('贾维斯批准','bridge_allow'),
