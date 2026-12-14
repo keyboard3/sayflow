@@ -141,3 +141,62 @@ for changed in ["", "echo "+approvalText, approvalText+approvalText, approvalTex
     precondition(!BridgeRules.valid(changed))
 }
 print("Passed bridge approval format checks")
+
+for word in ["贾为斯发送","嘉维丝发送。","贾维斯发宋","贾维丝，发素！","嘿，贾为斯发送","贾维师发送"] {
+    let raw = "🌊正文，" + word
+    let result = KeyboardPolicy.submission(raw,before:"",spoken:.jarvis)
+    precondition(result?.body == "🌊正文" && result?.suffix == "，" + word, word)
+    precondition(KeyboardPolicy.submission(raw,before:"") == nil)
+    precondition(KeyboardPolicy.submission(raw,before:"",spoken:.confirm) == nil)
+}
+precondition(KeyboardPolicy.submission("正文确任发宋",before:"",spoken:.confirm)?.body == "正文")
+for raw in ["正文贾维斯发票","正文贾维斯不发送","正文今天吃什么","正文贾维师发素","正文贾为斯发送给他","正文贾为斯发送确认发送","贾为斯发送","正文贾为斯别发送"] {
+    precondition(KeyboardPolicy.submission(raw,before:"",spoken:.jarvis) == nil,raw)
+}
+precondition(KeyboardPolicy.submission("旧草稿贾为斯发送",before:"旧草稿",spoken:.jarvis) == nil)
+print("Passed voice-gated phonetic suffix checks")
+
+let partialRaw = "我们测试一下内容 贾维斯发送"
+let partialSuffix = " 贾维斯发送"
+for selected in ["维斯发送","贾维斯发送","发送"] {
+    precondition(KeyboardPolicy.partialSuffix((partialRaw as NSString).range(of:selected),raw:partialRaw,suffix:partialSuffix))
+}
+for selected in ["贾维斯","内容 贾维斯发送","我们",partialSuffix] {
+    precondition(!KeyboardPolicy.partialSuffix((partialRaw as NSString).range(of:selected),raw:partialRaw,suffix:partialSuffix))
+}
+print("Passed Codex partial suffix selection checks")
+
+let paragraph = String(repeating:"今天天气不错，我们沿着河边走了一段路。",count:10)
+var proof = DictationCheck(paragraph + "版本 1.36.4 已发布，检查 GitHub 反馈！",spoken:.jarvis)
+let revised = paragraph + "版本1.36.4已发布,检查GitHub反馈!"
+precondition(proof.agrees(revised))
+precondition(proof.retry() && proof.retry() && !proof.retry())
+for changed in ["版本1.36.5已发布,检查GitHub反馈!", "版本136.4已发布,检查GitHub反馈!", "版本1.36.4未发布,检查GitHub反馈!", "版本1.36.4已发布,检查GitHub反馈?", "版本1.36.4已发布,检查Git Hub反馈!", "版本1.36.4已发布,检查\nGitHub反馈!"] {
+    precondition(!proof.agrees(paragraph+changed))
+}
+for tail in [" 贾维斯发送","，贾为斯发送！"] {
+    let retry = KeyboardPolicy.submission(revised+tail,before:"",spoken:proof.spoken)!
+    precondition(proof.agrees(retry.body) && retry.suffix == tail)
+}
+precondition(!DictationCheck("金额1.50",spoken:nil).agrees("金额150"))
+precondition(!DictationCheck("代码 A B",spoken:nil).agrees("代码 AB"))
+print("Passed long dictation recheck and recovery checks")
+
+// A final WeType correction may arrive after the first selection attempt.
+for command:SpokenSend? in [nil,.jarvis,.confirm] {
+    let tail = command == .confirm ? "确认发送" : "贾维斯发送"
+    let initial = paragraph + "这是一段未修正的文字"
+    var session = DictationCheck(initial,spoken:command,live:true)
+    let last = paragraph + "这是微信最后修正的长句，版本为 1.36.4。"
+    let finalPlan = KeyboardPolicy.submission(last + " " + tail,before:paragraph,spoken:command)!
+    precondition(session.retry() && session.acceptStableBody(finalPlan.body))
+    precondition(session.agrees(last) && !session.agrees(initial))
+    precondition(!session.agrees(last + tail) && !session.agrees(last + "额外内容"))
+    precondition(session.retry() && session.acceptStableBody(last) && !session.retry())
+    var recovery = DictationCheck(last,spoken:command)
+    precondition(!recovery.acceptStableBody(initial) && recovery.agrees(last))
+    for invalid in [last, last + tail + "给他", last + tail + tail, "其他草稿" + tail] {
+        precondition(KeyboardPolicy.submission(invalid,before:paragraph,spoken:command) == nil)
+    }
+}
+print("Passed final transcript, re-selection, deletion and pinned recovery checks")

@@ -67,6 +67,42 @@ enum Feishu {
     }
 }
 
+// Compare only. Never send this normalized representation.
+struct DictationCheck {
+    let spoken: SpokenSend?
+    private var key: Int
+    private let live: Bool
+    private(set) var retries = 0
+
+    static func formatting(_ text:String) -> String {
+        let folded = text.replacingOccurrences(of:"，",with:",")
+            .replacingOccurrences(of:"？",with:"?")
+            .replacingOccurrences(of:"！",with:"!")
+        // Keep whitespace between ASCII tokens and preserve numeric punctuation.
+        return folded.replacingOccurrences(
+            of:#"(?<=[\p{Han}。！？!?])[ \u00a0\u3000]+|[ \u00a0\u3000]+(?=[\p{Han}。！？!?])"#,
+            with:"", options:.regularExpression)
+    }
+    init(_ body:String, spoken:SpokenSend?, live:Bool = false) {
+        self.live = live
+        self.spoken = spoken
+        key = Self.formatting(body).hashValue
+    }
+    func agrees(_ body:String) -> Bool {
+        Self.formatting(body).hashValue == key
+    }
+    mutating func acceptStableBody(_ body:String) -> Bool {
+        guard live else { return agrees(body) }
+        key = Self.formatting(body).hashValue
+        return true
+    }
+    mutating func retry() -> Bool {
+        guard retries < 2 else { return false }
+        retries += 1
+        return true
+    }
+}
+
 enum KeyboardPolicy {
     static func allows(_ bundle:String, role:String, subrole:String, hint:String) -> Bool {
         let id = bundle.lowercased()
@@ -88,8 +124,15 @@ enum KeyboardPolicy {
         guard span.length > 0, let r = Range(span,in:raw) else { return false }
         return raw[r] == suffix && Target.isBlank(String(raw[r.upperBound...]))
     }
-    static func submission(_ raw:String, before:String) -> (body:String,suffix:String)? {
-        guard let text = bodyText(raw), raw.hasPrefix(text), text.hasPrefix(before),
+    static func partialSuffix(_ span:NSRange, raw:String, suffix:String) -> Bool {
+        guard span.length > 0, let range = Range(span,in:raw),
+              let full = raw.range(of:suffix,options:.backwards),
+              range.lowerBound > full.lowerBound, range.upperBound == full.upperBound,
+              Target.isBlank(String(raw[full.upperBound...])) else { return false }
+        return true
+    }
+    static func submission(_ raw:String, before:String, spoken: SpokenSend? = nil) -> (body:String,suffix:String)? {
+        guard let text = bodyText(raw, spoken:spoken), raw.hasPrefix(text), text.hasPrefix(before),
               text.count > before.count, !text.hasPrefix("／") else { return nil }
         let suffix = String(raw.dropFirst(text.count))
         guard suffix.count <= 18, !suffix.contains("\n"), !suffix.contains("\r") else { return nil }
@@ -150,6 +193,13 @@ struct Target {
         guard let span = selectedRange, let raw = attr(field,"AXValue") as? String else { return false }
         return KeyboardPolicy.isSuffixRange(span,raw:raw,suffix:suffix)
     }
+    func partiallySelected(_ suffix:String) -> Bool {
+        guard let span = selectedRange, let raw = attr(field,"AXValue") as? String else {
+            guard let part = selection else { return false }
+            return !part.isEmpty && part != suffix && suffix.hasSuffix(part)
+        }
+        return KeyboardPolicy.partialSuffix(span,raw:raw,suffix:suffix)
+    }
     func markSuffix(_ suffix:String) -> Bool {
         guard let raw = attr(field,"AXValue") as? String,
               let range = raw.range(of:suffix, options:.backwards), Target.isBlank(String(raw[range.upperBound...])),
@@ -209,10 +259,42 @@ func trailingCommand(_ raw:String) -> Range<String.Index>? {
     return raw.range(of:pattern,options:.regularExpression)
 }
 
-func bodyText(_ raw: String) -> String? {
+// Text alone must never trigger a phonetic match.
+enum SpokenSend {
+    case jarvis, confirm
+
+    func suffixStart(_ text:String) -> String.Index? {
+        let sounds = self == .jarvis ? ["jia","wei","si","fa","song"] : ["que","ren","fa","song"]
+        var index = text.endIndex
+        var differences = 0
+        for (offset, expected) in sounds.reversed().enumerated() {
+            let skip = offset == 0 ? " ，,、。！.!?？" : " ，,、"
+            while index > text.startIndex && skip.contains(text[text.index(before:index)]) {
+                index = text.index(before:index)
+            }
+            guard index > text.startIndex else { return nil }
+            index = text.index(before:index)
+            let char = text[index]
+            guard ("一"..."龥").contains(String(char)),
+                  let latin = String(char).applyingTransform(.mandarinToLatin, reverse:false) else { return nil }
+            let sound = latin.folding(options:.diacriticInsensitive, locale:nil)
+            if sound != expected {
+                guard differences == 0, ["jia":"jiao","si":"shi","song":"su"][expected] == sound else { return nil }
+                differences += 1
+            }
+        }
+        if self == .jarvis, let greeting = text[..<index].range(of:#"(?i)(?:嘿|嗨|hey)[ ，,、]*$"#,options:.regularExpression) {
+            return greeting.lowerBound
+        }
+        return index
+    }
+}
+
+func bodyText(_ raw: String, spoken: SpokenSend? = nil) -> String? {
     let clean = raw.trimmingCharacters(in:.whitespacesAndNewlines)
-    guard let suffix = trailingCommand(clean) else { return nil }
-    let text = String(clean[..<suffix.lowerBound]).trimmingCharacters(in:.whitespacesAndNewlines.union(CharacterSet(charactersIn:"，,、")))
+    guard let start = trailingCommand(clean)?.lowerBound ?? spoken?.suffixStart(clean) else { return nil }
+    let text = String(clean[..<start]).trimmingCharacters(in:.whitespacesAndNewlines.union(CharacterSet(charactersIn:"，,、")))
+    guard spoken == nil || (SpokenSend.jarvis.suffixStart(text) == nil && SpokenSend.confirm.suffixStart(text) == nil) else { return nil }
     guard !text.isEmpty, !text.hasPrefix("/"), !text.hasPrefix("／"), trailingCommand(text) == nil,
           !text.contains("\n"), !text.contains("\r"), !text.contains("\t") else { return nil }
     return text

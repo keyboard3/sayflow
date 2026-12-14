@@ -29,10 +29,12 @@ final class Controller: NSObject, NSApplicationDelegate {
     let login = NSMenuItem()
     var before = ""
     var watch = DictationWatch()
-    var expectedDictation:String?
+    var endingStart:TimeInterval?
+    var check:DictationCheck?
+    var recoveryCheck:DictationCheck?
     var recoveryFingerprint:Int?
     var recoveryTarget: Target? {
-        didSet { recoveryFingerprint = nil }
+        didSet { recoveryFingerprint = nil; recoveryCheck = nil }
     }
     var uncertainSend: (target:Target, draft:String)?
     var ear: Ear?
@@ -181,9 +183,9 @@ final class Controller: NSObject, NSApplicationDelegate {
              (.idle,"newline"), (.idle,"undo"), (.idle,"select_all"), (.idle,"escape"):
             startShortcut(event)
         case (.recording,"send"), (.recording,"send_draft"):
-            end()
+            end(spoken:event == "send" ? .confirm : .jarvis)
         case (.opening,"send_draft") where ownsVoice && weTypeActive() == true:
-            end()
+            end(spoken:.jarvis)
         case (.recording,"retry"),(.recording,"stop_dictation"),(.recording,"escape"):
             cancel()
         case (_,"cancel") where stage != .idle: cancel()
@@ -219,14 +221,19 @@ final class Controller: NSObject, NSApplicationDelegate {
             return
         }
         guard let text = t.value else { failShortcut("无法读取正文"); return }
-        if let original = recoveryTarget, trailingCommand(text) != nil,
-           original.matches() || (original.sameWindowAndRoute(t) && recoveryFingerprint == text.hashValue) {
+        let residual = trailingCommand(text) != nil || SpokenSend.jarvis.suffixStart(text) != nil || SpokenSend.confirm.suffixStart(text) != nil
+        if let original = recoveryTarget, residual, original.sameWindowAndRoute(t),
+           let plan = KeyboardPolicy.submission(text,before:"",spoken:recoveryCheck?.spoken),
+           recoveryCheck?.agrees(plan.body) ?? (recoveryFingerprint == text.hashValue) {
+            let spoken = recoveryCheck?.spoken
+            check = DictationCheck(plan.body,spoken:spoken)
             target = t
             before = ""
-            end()
+            logState("恢复同一窗口的未发送口令")
+            end(spoken:spoken)
             return
         }
-        guard !requireSuffix, trailingCommand(text) == nil else {
+        guard !requireSuffix, !residual else {
             failShortcut("请核对残留口令，未发送")
             return
         }
@@ -309,6 +316,9 @@ final class Controller: NSObject, NSApplicationDelegate {
             self.recoveryTarget = nil
             self.uncertainSend = (t,draft)
             self.pressSend(t.surface)
+            if let start = self.endingStart {
+                logState("结束听写触发至发送键 · " + String(Int((ProcessInfo.processInfo.systemUptime - start)*1000)) + " ms")
+            }
             self.status("已按发送键 · " + t.surface.rawValue)
             self.checkCleared(t, 12)
         }
@@ -386,7 +396,6 @@ final class Controller: NSObject, NSApplicationDelegate {
                     self.failShortcut("原框发生变化，未发送")
                     return
                 }
-                self.expectedDictation = raw
                 logState("微信末尾口令稳定 · 触发收音结束")
                 self.end()
             case .stopped:
@@ -403,17 +412,19 @@ final class Controller: NSObject, NSApplicationDelegate {
         if ownsVoice && weTypeActive() == true { press(58) }
         ownsVoice = false
     }
-    func end() {
+    func end(spoken:SpokenSend? = nil) {
         sequence += 1
+        endingStart = ProcessInfo.processInfo.systemUptime
         stage = .ending
         stopVoice()
         guard let t = target, t.matches() else { failShortcut("焦点改变，未发送"); return }
         recoveryTarget = t
+        recoveryCheck = check
         status("已识别发送 · 停止听写并核对末尾口令")
-        settle(t,20,nil)
+        settle(t,42,nil,spoken:spoken)
     }
-    func settle(_ t:Target,_ attempts:Int,_ previous:String?,_ stable:Int = 0) {
-        after(0.24) {
+    func settle(_ t:Target,_ attempts:Int,_ previous:String?,_ stable:Int = 0, spoken:SpokenSend?) {
+        after(0.10) {
             guard self.authorized, t.matches() else {
                 self.failShortcut("原输入框失焦，未发送")
                 return
@@ -425,23 +436,36 @@ final class Controller: NSObject, NSApplicationDelegate {
                 return
             }
             let samples = stopped && previous == raw ? stable + 1 : 0
-            if stopped, let raw, samples >= 4,
-               let plan = KeyboardPolicy.submission(raw,before:self.before) {
-                if let expected = self.expectedDictation,
-                   KeyboardPolicy.submission(expected,before:self.before)?.body != plan.body {
-                    self.failShortcut("停止收音后正文发生变化，未发送")
+            if stopped, let raw, samples >= 3,
+               let plan = KeyboardPolicy.submission(raw,before:self.before,spoken:spoken) {
+                // Recovery already has a pinned draft. Only live dictation may
+                // adopt a revised, stable transcript before the first deletion.
+                if self.check == nil {
+                    self.check = DictationCheck(plan.body,spoken:spoken,live:true)
+                }
+                guard self.check?.acceptStableBody(plan.body) == true else {
+                    self.failShortcut("恢复时草稿已变，未发送")
                     return
                 }
+                self.recoveryCheck = self.check
                 self.recoveryFingerprint = raw.hashValue
                 self.removeCommand(t,raw,plan.body,plan.suffix)
             } else {
-                self.settle(t,attempts-1,raw,samples)
+                self.settle(t,attempts-1,stopped ? raw : nil,samples,spoken:spoken)
             }
         }
     }
+    func recheck(_ t:Target) {
+        guard t.matches(), authorized, weTypeActive() == false, check?.retry() == true else {
+            failShortcut("选区或正文持续变化，未发送")
+            return
+        }
+        logState("重新读取正文并定位末尾口令")
+        settle(t,10,nil,spoken:check?.spoken)
+    }
     func removeCommand(_ t:Target,_ raw:String,_ body:String,_ suffix:String) {
-        guard t.matches(), t.value == raw else { failShortcut("正文已变，未发送"); return }
-        if t.surface == .codex && t.selectedRange?.length == 0 {
+        guard t.matches(), t.value == raw else { recheck(t); return }
+        if (t.surface == .codex || t.surface == .feishu) && t.selectedRange?.length == 0 {
             // Chromium editors can re-render when their AX selection is set.
             // Select from the caret and verify the actual suffix before deleting.
             for _ in suffix {
@@ -454,7 +478,7 @@ final class Controller: NSObject, NSApplicationDelegate {
         verifySuffix(t,raw,body,suffix,attempt:0)
     }
     func verifySuffix(_ t:Target,_ raw:String,_ body:String,_ suffix:String,attempt:Int) {
-        after(0.18) {
+        after(attempt == 0 ? 0.10 : 0.18) {
             guard self.authorized, t.matches() else {
                 self.failShortcut("选区核验时焦点已变")
                 return
@@ -463,7 +487,7 @@ final class Controller: NSObject, NSApplicationDelegate {
                 if attempt < 2 {
                     self.verifySuffix(t,raw,body,suffix,attempt:attempt+1)
                 } else {
-                    self.failShortcut("选区核验时正文已变，未发送")
+                    self.recheck(t)
                 }
                 return
             }
@@ -474,6 +498,22 @@ final class Controller: NSObject, NSApplicationDelegate {
             if !t.suffixSelected(suffix) {
                 if attempt == 0 {
                     self.verifySuffix(t,raw,body,suffix,attempt:1)
+                    return
+                }
+                if attempt == 1 && (t.surface == .codex || t.surface == .feishu) && t.partiallySelected(suffix) {
+                    guard t.matches(), t.value == raw else {
+                        self.recheck(t)
+                        return
+                    }
+                    logState(t.surface.rawValue + " 末尾口令部分选中 · 重新定位完整选区")
+                    if (t.surface == .feishu || !t.markSuffix(suffix)), let part = t.selection, !part.isEmpty,
+                       suffix.hasSuffix(part), part.count < suffix.count {
+                        for _ in 0..<(suffix.count - part.count) {
+                            guard t.matches() else { self.failShortcut("选区焦点改变，未发送"); return }
+                            press(123,flags:.maskShift)
+                        }
+                    }
+                    self.verifySuffix(t,raw,body,suffix,attempt:2)
                     return
                 }
                 if attempt == 1 && (t.selectedRange?.length == 0 || (t.selectedRange == nil && t.selection == "")) {
@@ -487,22 +527,35 @@ final class Controller: NSObject, NSApplicationDelegate {
                 self.failShortcut("无法核对末尾口令选区，未删除或发送")
                 return
             }
+            guard t.matches(), t.value == raw else { self.recheck(t); return }
             press(51)
-            self.after(0.3) {
-                guard t.matches(), t.value == body else {
-                    self.failShortcut("正文不一致，未发送")
-                    return
-                }
-                self.stage = .shortcut
-                self.submitDraft(t,body)
+            self.awaitDeletion(t,body,remaining:6)
+        }
+    }
+    func awaitDeletion(_ t:Target,_ body:String,remaining:Int) {
+        after(0.10) {
+            guard self.authorized, t.matches(), weTypeActive() == false else {
+                self.failShortcut("删除口令后目标或收音状态变化，未发送")
+                return
             }
+            guard let current = t.value, current == body || self.check?.agrees(current) == true else {
+                if remaining > 0 {
+                    self.awaitDeletion(t,body,remaining:remaining-1)
+                } else {
+                    self.failShortcut("正文不一致，未发送")
+                }
+                return
+            }
+            self.stage = .shortcut
+            self.submitDraft(t,current)
         }
     }
     func finish() {
         sequence += 1
         stage = .idle
         target = nil
-        expectedDictation = nil
+        check = nil
+        endingStart = nil
         watch = DictationWatch()
         before = ""
         item.button?.title = ready ? "SF" : "SF …"
